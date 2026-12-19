@@ -1,0 +1,38 @@
+name: Solar Generation Monitor
+
+on:
+  schedule:
+    # Runs every 30 mins from 01:30 UTC (7:00 AM IST) to 13:30 UTC (7:00 PM IST)
+    - cron: '0,30 1-13 * * *'
+  workflow_dispatch: # Allows manual testing from the Actions tab
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Restore daily solar state
+        uses: actions/cache@v4
+        with:
+          path: solar-state.json
+          key: solar-state-${{ github.run_id }}
+          restore-keys: |
+            solar-state-
+
+      - name: Run Solar Monitor
+        env:
+          ISOLAR_APP_KEY: ${{ secrets.ISOLAR_APP_KEY }}
+          ISOLAR_SECRET_KEY: ${{ secrets.ISOLAR_SECRET_KEY }}
+          ISOLAR_USERNAME: ${{ secrets.ISOLAR_USERNAME }}
+          ISOLAR_PASSWORD: ${{ secrets.ISOLAR_PASSWORD }}
+          ISOLAR_PLANT_ID: ${{ secrets.ISOLAR_PLANT_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: node eodSolar.mjs
