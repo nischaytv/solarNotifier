@@ -1,0 +1,57 @@
+name: Solar Push Notifications
+
+on:
+  schedule:
+    # Every 30 min from 00:00 to 13:30 UTC (05:30 to 19:00 IST)
+    - cron: "*/30 0-13 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: solar-notify
+  cancel-in-progress: false
+
+jobs:
+  poll-and-notify:
+    runs-on: ubuntu-latest
+    env:
+      TZ: Asia/Kolkata
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run solar notifier
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ISOLAR_BASE_URL: ${{ secrets.ISOLAR_BASE_URL }}
+          ISOLAR_APP_KEY: ${{ secrets.ISOLAR_APP_KEY }}
+          ISOLAR_USERNAME: ${{ secrets.ISOLAR_USERNAME }}
+          ISOLAR_PASSWORD: ${{ secrets.ISOLAR_PASSWORD }}
+          ISOLAR_PLANT_ID: ${{ secrets.ISOLAR_PLANT_ID }}
+          FIRST_KW: ${{ secrets.FIRST_KW }}
+          MILESTONE_KW: ${{ secrets.MILESTONE_KW }}
+          TARIFF_PER_KWH: ${{ secrets.TARIFF_PER_KWH }}
+          SOLAR_LAT: ${{ secrets.SOLAR_LAT }}
+          SOLAR_LON: ${{ secrets.SOLAR_LON }}
+        run: python solar_notify.py
+
+      - name: Commit updated state
+        run: |
+          if [ -n "$(git status --porcelain state.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state.json
+            git commit -m "chore: update solar state [skip ci]"
+            git push
+          fi
