@@ -41,7 +41,10 @@ jobs:
           ISOLAR_PLANT_ID: ${{ secrets.ISOLAR_PLANT_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python solar_notify.py
+        run: |
+          echo "ISOLAR_USERNAME length: ${#ISOLAR_USERNAME}"
+          python -c "import os; print([k for k in sorted(os.environ) if 'ISOLAR' in k or 'TELEGRAM' in k])"
+          python solar_notify.py
 
       - name: Save updated state.json (if changed)
         run: |
@@ -50,5 +53,6 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add state.json
             git commit -m "chore: update solar notification state"
+            git pull --rebase --autostash
             git push
           fi
