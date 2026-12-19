@@ -1,0 +1,50 @@
+name: Solar Push Notifications
+
+on:
+  schedule:
+    # Runs every 30 minutes from 00:30 UTC to 13:30 UTC (6:00 AM – 7:00 PM IST)
+    - cron: '*/30 0-13 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write  # Needed only if solar_notify.py commits state.json back to the repo
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; else pip install requests; fi
+
+      - name: Run solar notifier
+        env:
+          ISOLAR_BASE_URL: https://gateway.isolarcloud.in
+          ISOLAR_APP_KEY: ${{ secrets.ISOLAR_APP_KEY }}
+          ISOLAR_SECRET_KEY: ${{ secrets.ISOLAR_SECRET_KEY }}
+          ISOLAR_USER: ${{ secrets.ISOLAR_USER }}
+          ISOLAR_PASSWORD: ${{ secrets.ISOLAR_PASSWORD }}
+          ISOLAR_PLANT_ID: ${{ secrets.ISOLAR_PLANT_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python solar_notify.py
+
+      - name: Save updated state.json (if changed)
+        run: |
+          if [ -f state.json ] && ! git diff --quiet state.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state.json
+            git commit -m "chore: update solar notification state"
+            git push
+          fi
