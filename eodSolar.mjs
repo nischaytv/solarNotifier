@@ -14,10 +14,17 @@ const CONFIG = {
   password: process.env.ISOLAR_PASSWORD || 'YOUR_ISOLARCLOUD_PASSWORD',
   psId: process.env.ISOLAR_PLANT_ID || 'YOUR_PLANT_ID',
 
-  // Milestone & EOD Settings (IST)
-  unitStepKwh: 1,       // Notify every 1 unit (1 kWh) generated
-  eodHourIst: 18,       // Send End-of-Day summary at/after 18:30 IST
+  // Specific Milestone & EOD Settings (IST)
+  milestonesKwh: [1, 10], // Notify ONLY at 1st unit (1 kWh) and 10th unit (10 kWh)
+  eodHourIst: 18,         // Send End-of-Day summary at/after 18:30 IST
   eodMinuteIst: 30,
+
+  // Daytime Offline Detection Window (IST)
+  dayStartHourIst: 7,
+  dayStartMinuteIst: 30,
+  dayEndHourIst: 17,
+  dayEndMinuteIst: 30,
+  staleThresholdMinutes: 45,
 
   // Telegram Settings
   telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || 'YOUR_TELEGRAM_BOT_TOKEN',
@@ -29,11 +36,25 @@ async function loadState(todayIst) {
   try {
     const raw = await fs.readFile(STATE_FILE, 'utf8');
     const state = JSON.parse(raw);
-    if (state.date === todayIst) return state;
+    if (state.date === todayIst) {
+      return {
+        date: todayIst,
+        notifiedMilestones: Array.isArray(state.notifiedMilestones) ? state.notifiedMilestones : [],
+        eodSent: state.eodSent ?? false,
+        alertActive: state.alertActive ?? false,
+        lastAlertReason: state.lastAlertReason ?? '',
+      };
+    }
   } catch {
     // First run today
   }
-  return { date: todayIst, lastNotifiedUnit: 0, eodSent: false };
+  return {
+    date: todayIst,
+    notifiedMilestones: [],
+    eodSent: false,
+    alertActive: false,
+    lastAlertReason: '',
+  };
 }
 
 async function saveState(state) {
@@ -130,7 +151,7 @@ function getIstParts() {
     }).format(now)
   );
 
-  return { dateStr, displayDate, timeStr, hour, minute };
+  return { nowMs: now.getTime(), dateStr, displayDate, timeStr, hour, minute };
 }
 
 // --- MAIN SINGLE-RUN EXECUTION ---
@@ -165,12 +186,77 @@ async function run() {
     const currPowerUnit = plant.curr_power?.unit ?? 'W';
     const todayIncome = `₹${plant.today_income?.value ?? '0'}`;
 
-    // 3. Notify on every new 1 kWh (1 unit) milestone
-    const currentWholeUnit = Math.floor(todayKwhNum / CONFIG.unitStepKwh) * CONFIG.unitStepKwh;
+    // 3. Fault & Daytime Offline Health Check
+    const faultCount = Number(plant.fault_count ?? 0);
+    const alarmCount = Number(plant.alarm_count ?? 0);
+    const psStatus = Number(plant.ps_status ?? 1);
 
-    if (currentWholeUnit > state.lastNotifiedUnit) {
+    const currentMins = ist.hour * 60 + ist.minute;
+    const dayStartMins = CONFIG.dayStartHourIst * 60 + CONFIG.dayStartMinuteIst;
+    const dayEndMins = CONFIG.dayEndHourIst * 60 + CONFIG.dayEndMinuteIst;
+    const isDaytime = currentMins >= dayStartMins && currentMins <= dayEndMins;
+
+    let minutesSinceUpdate = 0;
+    if (plant.curr_power_update_time) {
+      const lastUpdateMs = Date.parse(plant.curr_power_update_time);
+      if (!Number.isNaN(lastUpdateMs)) {
+        minutesSinceUpdate = Math.floor((ist.nowMs - lastUpdateMs) / 60000);
+      }
+    }
+
+    const issues = [];
+    if (faultCount > 0) issues.push(`${faultCount} active inverter fault(s)`);
+    if (alarmCount > 0) issues.push(`${alarmCount} active alarm(s)`);
+    if (isDaytime && psStatus !== 1) {
+      issues.push(`Inverter offline during daylight (status code: ${psStatus})`);
+    }
+    if (isDaytime && minutesSinceUpdate > CONFIG.staleThresholdMinutes) {
+      issues.push(`No telemetry update for ${minutesSinceUpdate} mins (possible Wi-Fi/MCB drop)`);
+    }
+
+    if (issues.length > 0) {
+      const reasonText = issues.join('; ');
+      if (!state.alertActive || state.lastAlertReason !== reasonText) {
+        const alertMsg = [
+          `🚨 *Solar Alert — ${plant.ps_name}*`,
+          `🕒 *Time:* ${ist.timeStr} IST`,
+          `⚠️ *Issue:* ${reasonText}`,
+          `⚡ *Generated Before Issue:* ${todayKwhNum} kWh`,
+          `🔌 *Tip:* Check Solar AC MCB, grid supply, or 2.4 GHz Wi-Fi.`,
+        ].join('\n');
+
+        await sendTelegramMessage(alertMsg);
+        console.log(`[${ist.timeStr}] 🚨 Sent Fault/Offline Alert: ${reasonText}`);
+
+        state.alertActive = true;
+        state.lastAlertReason = reasonText;
+        await saveState(state);
+      }
+    } else if (state.alertActive) {
+      const recoveryMsg = [
+        `✅ *Solar System Recovered — ${plant.ps_name}*`,
+        `🕒 *Time:* ${ist.timeStr} IST`,
+        `☀️ *Current Output:* ${currPowerW} ${currPowerUnit}`,
+        `🔋 *Total Today:* ${todayKwhNum} kWh`,
+      ].join('\n');
+
+      await sendTelegramMessage(recoveryMsg);
+      console.log(`[${ist.timeStr}] ✅ Sent System Recovery Alert!`);
+
+      state.alertActive = false;
+      state.lastAlertReason = '';
+      await saveState(state);
+    }
+
+    // 4. Notify ONLY at 1st unit (1 kWh) and 10th unit (10 kWh)
+    const pendingMilestones = CONFIG.milestonesKwh.filter(
+      (m) => todayKwhNum >= m && !state.notifiedMilestones.includes(m)
+    );
+
+    if (pendingMilestones.length > 0) {
+      const highestReached = Math.max(...pendingMilestones);
       const milestoneMsg = [
-        `⚡ *Solar Milestone: ${currentWholeUnit} Unit${currentWholeUnit > 1 ? 's' : ''} Generated!*`,
+        `⚡ *Solar Milestone: ${highestReached} Unit${highestReached > 1 ? 's' : ''} Generated!*`,
         `🕒 *Time:* ${ist.timeStr} IST`,
         `🔋 *Total Today:* ${todayKwhNum} kWh`,
         `☀️ *Current Output:* ${currPowerW} ${currPowerUnit}`,
@@ -178,17 +264,17 @@ async function run() {
       ].join('\n');
 
       await sendTelegramMessage(milestoneMsg);
-      console.log(`[${ist.timeStr}] ✅ Sent ${currentWholeUnit} kWh milestone alert!`);
+      console.log(`[${ist.timeStr}] ✅ Sent ${highestReached} kWh milestone alert!`);
 
-      state.lastNotifiedUnit = currentWholeUnit;
+      state.notifiedMilestones.push(...pendingMilestones);
       await saveState(state);
     } else {
       console.log(
-        `[${ist.timeStr}] Today: ${todayKwhNum} kWh | Live: ${currPowerW} ${currPowerUnit} (Last alert: ${state.lastNotifiedUnit} kWh)`
+        `[${ist.timeStr}] Today: ${todayKwhNum} kWh | Live: ${currPowerW} ${currPowerUnit} (Notified: [${state.notifiedMilestones.join(', ')}])`
       );
     }
 
-    // 4. Send End-of-Day Summary once after 18:30 IST
+    // 5. Send End-of-Day Summary once after 18:30 IST
     const isPastEodTime =
       ist.hour > CONFIG.eodHourIst ||
       (ist.hour === CONFIG.eodHourIst && ist.minute >= CONFIG.eodMinuteIst);
@@ -198,8 +284,8 @@ async function run() {
       const totalEnergy = `${plant.total_energy?.value ?? '0'} ${plant.total_energy?.unit ?? 'kWh'}`;
       const totalIncome = `₹${plant.total_income?.value ?? '0'}`;
       const co2Today = `${plant.co2_reduce?.value ?? '0'} ${plant.co2_reduce?.unit ?? 'kg'}`;
-      const faults = (plant.fault_count ?? 0) + (plant.alarm_count ?? 0);
-      const statusText = faults === 0 ? '✅ Normal (0 faults)' : `⚠️ ${faults} alert(s)`;
+      const totalIssues = faultCount + alarmCount;
+      const statusText = totalIssues === 0 ? '✅ Normal (0 faults)' : `⚠️ ${totalIssues} alert(s)`;
 
       const eodMsg = [
         `☀️ *End-of-Day Solar Report — ${plant.ps_name}*`,
