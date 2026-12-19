@@ -10,9 +10,26 @@ STATE_PATH = "state.json"
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
+import os
+
+expected = [
+    "ISOLAR_APP_KEY",
+    "ISOLAR_PASSWORD",
+    "ISOLAR_PLANT_ID",
+    "ISOLAR_USERNAME",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_CHAT_ID",
+]
+missing = [k for k in expected if not os.environ.get(k)]
+print("Present env keys:", sorted(k for k in expected if k not in missing))
+if missing:
+    raise RuntimeError(f"Missing env vars: {missing}")
+
+USERNAME = os.environ["ISOLAR_USERNAME"]
+
 BASE_URL = os.environ.get("ISOLAR_BASE_URL", "https://gateway.isolarcloud.com")
 APP_KEY = os.environ["ISOLAR_APP_KEY"]
-USERNAME = os.environ["ISOLAR_USERNAME"]
+
 PASSWORD = os.environ["ISOLAR_PASSWORD"]
 PLANT_ID = os.environ["ISOLAR_PLANT_ID"]
 
