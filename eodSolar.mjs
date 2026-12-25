@@ -1,10 +1,11 @@
-// new code
+//new code v2
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STATE_FILE = path.join(__dirname, 'solar-state.json');
+const DATA_FILE = path.join(__dirname, 'solar-data.json');
 
 const CONFIG = {
   baseUrl: ['https://', 'gateway', '.isolarcloud.in'].join(''),
@@ -18,8 +19,8 @@ const CONFIG = {
   dryRun: process.env.DRY_RUN === 'true',
 
   // Specific Milestone & EOD Settings (IST)
-  milestonesKwh: [1, 10], // Notify ONLY at 1st unit (1 kWh) and 10th unit (10 kWh)
-  eodHourIst: 18,         // Send End-of-Day summary at/after 18:30 IST
+  milestonesKwh: [1, 10],
+  eodHourIst: 18,
   eodMinuteIst: 30,
 
   // Daytime Offline Detection Window (IST)
@@ -34,7 +35,7 @@ const CONFIG = {
   telegramChatId: process.env.TELEGRAM_CHAT_ID || 'YOUR_TELEGRAM_CHAT_ID',
 };
 
-// --- STATE PERSISTENCE ---
+// --- STATE & JSON DATA PERSISTENCE ---
 async function loadState(todayIst) {
   try {
     const raw = await fs.readFile(STATE_FILE, 'utf8');
@@ -66,6 +67,44 @@ async function saveState(state) {
     return;
   }
   await fs.writeFile(STATE_FILE, JSON.stringify(state, null, 2), 'utf8');
+}
+
+async function publishJsonData(payload, ist) {
+  let existingHistory = [];
+  try {
+    const raw = await fs.readFile(DATA_FILE, 'utf8');
+    const prev = JSON.parse(raw);
+    if (prev.date === ist.dateStr && Array.isArray(prev.intradayHistory)) {
+      existingHistory = prev.intradayHistory;
+    }
+  } catch {
+    // No previous data file or new day
+  }
+
+  // Append current reading (avoid duplicate timestamps)
+  const lastEntry = existingHistory[existingHistory.length - 1];
+  if (!lastEntry || lastEntry.timeIst !== ist.timeStr) {
+    existingHistory.push({
+      timeIst: ist.timeStr,
+      powerWatts: payload.live.powerWatts,
+      todayKwh: payload.generation.todayKwh,
+    });
+  }
+
+  const output = {
+    ...payload,
+    intradayHistory: existingHistory,
+  };
+
+  if (CONFIG.dryRun) {
+    console.log('\n--- [DRY_RUN] SOLAR-DATA.JSON PREVIEW ---');
+    console.log(JSON.stringify(output, null, 2));
+    console.log('-----------------------------------------\n');
+    return;
+  }
+
+  await fs.writeFile(DATA_FILE, JSON.stringify(output, null, 2), 'utf8');
+  console.log(`[${ist.timeStr}] 📄 Updated solar-data.json`);
 }
 
 // --- API REQUEST WRAPPER ---
@@ -165,7 +204,15 @@ function getIstParts(dateObj = new Date()) {
     }).format(validDate)
   );
 
-  return { nowMs: validDate.getTime(), dateStr, displayDate, timeStr, hour, minute };
+  return {
+    nowMs: validDate.getTime(),
+    isoUtc: validDate.toISOString(),
+    dateStr,
+    displayDate,
+    timeStr,
+    hour,
+    minute,
+  };
 }
 
 function parseSungrowIstTimestamp(rawTs) {
@@ -237,9 +284,17 @@ async function run() {
 
     const todayKwhNum = parseFloat(plant.today_energy?.value ?? '0') || 0;
     const rawPowerVal = parseFloat(plant.curr_power?.value);
+    const powerUnit = plant.curr_power?.unit ?? 'W';
+    const powerWatts = Number.isNaN(rawPowerVal)
+      ? 0
+      : String(powerUnit).toLowerCase() === 'kw'
+        ? Math.round(rawPowerVal * 1000)
+        : rawPowerVal;
+
     const currPowerDisplay = Number.isNaN(rawPowerVal)
       ? '0 W (Standby)'
-      : `${rawPowerVal} ${plant.curr_power?.unit ?? 'W'}`;
+      : `${rawPowerVal} ${powerUnit}`;
+    const todayIncomeNum = parseFloat(plant.today_income?.value ?? '0') || 0;
     const todayIncome = `₹${plant.today_income?.value ?? '0'}`;
 
     // 3. Fault & Daytime Offline Health Check
@@ -268,6 +323,49 @@ async function run() {
       issues.push(`No telemetry update for ${minutesSinceUpdate} mins (possible Wi-Fi/MCB drop)`);
     }
 
+    // 4. Publish JSON Data to solar-data.json
+    const totalEnergyNum = parseFloat(plant.total_energy?.value ?? '0') || 0;
+    const totalIncomeNum = parseFloat(plant.total_income?.value ?? '0') || 0;
+    const eqHoursNum = parseFloat(plant.equivalent_hour?.value ?? '0') || 0;
+    const co2TodayNum = parseFloat(plant.co2_reduce?.value ?? '0') || 0;
+
+    await publishJsonData(
+      {
+        plantId: String(plant.ps_id),
+        plantName: plant.ps_name,
+        date: ist.dateStr,
+        lastCheckedIst: `${ist.displayDate}, ${ist.timeStr} IST`,
+        lastCheckedUtc: ist.isoUtc,
+        inverterLastTelemetry: plant.curr_power_update_time ?? null,
+        live: {
+          powerWatts,
+          display: currPowerDisplay,
+          status: psStatus === 1 ? 'online' : 'offline',
+          statusCode: psStatus,
+        },
+        generation: {
+          todayKwh: todayKwhNum,
+          peakSunHours: eqHoursNum,
+          totalEnergy: totalEnergyNum,
+          totalEnergyUnit: plant.total_energy?.unit ?? 'kWh',
+        },
+        savings: {
+          currency: 'INR',
+          todayInr: todayIncomeNum,
+          totalInr: totalIncomeNum,
+          co2AvoidedTodayKg: co2TodayNum,
+        },
+        health: {
+          healthy: issues.length === 0,
+          faultCount,
+          alarmCount,
+          issues,
+        },
+      },
+      ist
+    );
+
+    // 5. Send Fault / Recovery Alerts
     if (issues.length > 0) {
       const reasonText = issues.join('; ');
       if (!state.alertActive || state.lastAlertReason !== reasonText) {
@@ -302,7 +400,7 @@ async function run() {
       await saveState(state);
     }
 
-    // 4. Notify ONLY at 1st unit (1 kWh) and 10th unit (10 kWh) with milestone crossing time
+    // 6. Notify ONLY at 1st unit (1 kWh) and 10th unit (10 kWh)
     const pendingMilestones = CONFIG.milestonesKwh.filter(
       (m) => todayKwhNum >= m && !state.notifiedMilestones.includes(m)
     );
@@ -333,16 +431,16 @@ async function run() {
       );
     }
 
-    // 5. Send End-of-Day Summary once after 18:30 IST
+    // 7. Send End-of-Day Summary once after 18:30 IST
     const isPastEodTime =
       ist.hour > CONFIG.eodHourIst ||
       (ist.hour === CONFIG.eodHourIst && ist.minute >= CONFIG.eodMinuteIst);
 
     if (isPastEodTime && !state.eodSent) {
-      const eqHours = `${plant.equivalent_hour?.value ?? '0'} ${plant.equivalent_hour?.unit ?? 'h'}`;
-      const totalEnergy = `${plant.total_energy?.value ?? '0'} ${plant.total_energy?.unit ?? 'kWh'}`;
-      const totalIncome = `₹${plant.total_income?.value ?? '0'}`;
-      const co2Today = `${plant.co2_reduce?.value ?? '0'} ${plant.co2_reduce?.unit ?? 'kg'}`;
+      const eqHours = `${eqHoursNum} ${plant.equivalent_hour?.unit ?? 'h'}`;
+      const totalEnergy = `${totalEnergyNum} ${plant.total_energy?.unit ?? 'kWh'}`;
+      const totalIncome = `₹${totalIncomeNum}`;
+      const co2Today = `${co2TodayNum} ${plant.co2_reduce?.unit ?? 'kg'}`;
       const totalIssues = faultCount + alarmCount;
       const statusText = totalIssues === 0 ? '✅ Normal (0 faults)' : `⚠️ ${totalIssues} alert(s)`;
 
