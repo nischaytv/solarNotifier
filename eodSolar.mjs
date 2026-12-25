@@ -1,6 +1,4 @@
-//old working code
-
-// eodSolar.mjs
+// new code
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +13,9 @@ const CONFIG = {
   username: process.env.ISOLAR_USERNAME || 'YOUR_ISOLARCLOUD_EMAIL',
   password: process.env.ISOLAR_PASSWORD || 'YOUR_ISOLARCLOUD_PASSWORD',
   psId: process.env.ISOLAR_PLANT_ID || 'YOUR_PLANT_ID',
+
+  // Set DRY_RUN=true when testing locally to print to console instead of Telegram
+  dryRun: process.env.DRY_RUN === 'true',
 
   // Specific Milestone & EOD Settings (IST)
   milestonesKwh: [1, 10], // Notify ONLY at 1st unit (1 kWh) and 10th unit (10 kWh)
@@ -60,6 +61,10 @@ async function loadState(todayIst) {
 }
 
 async function saveState(state) {
+  if (CONFIG.dryRun) {
+    console.log('[DRY_RUN] Skipped saving solar-state.json');
+    return;
+  }
   await fs.writeFile(STATE_FILE, JSON.stringify(state, null, 2), 'utf8');
 }
 
@@ -105,6 +110,13 @@ async function callSungrowApi(endpoint, payloadObj) {
 
 // --- TELEGRAM SENDER ---
 async function sendTelegramMessage(text) {
+  if (CONFIG.dryRun) {
+    console.log('\n--- [DRY_RUN] TELEGRAM MESSAGE PREVIEW ---');
+    console.log(text);
+    console.log('------------------------------------------\n');
+    return;
+  }
+
   const telegramBase = ['https://', 'api', '.telegram.org'].join('');
   const url = `${telegramBase}/bot${CONFIG.telegramBotToken}/sendMessage`;
 
@@ -123,17 +135,17 @@ async function sendTelegramMessage(text) {
   }
 }
 
-// --- IST TIME HELPER ---
-function getIstParts() {
-  const now = new Date();
-  const dateStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
-  const displayDate = now.toLocaleDateString('en-IN', {
+// --- IST TIME & SUNGROW TIMESTAMP PARSER ---
+function getIstParts(dateObj = new Date()) {
+  const validDate = Number.isNaN(dateObj.getTime()) ? new Date() : dateObj;
+  const dateStr = validDate.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const displayDate = validDate.toLocaleDateString('en-IN', {
     timeZone: 'Asia/Kolkata',
     day: '2-digit',
     month: 'short',
     year: 'numeric',
   });
-  const timeStr = now.toLocaleTimeString('en-IN', {
+  const timeStr = validDate.toLocaleTimeString('en-IN', {
     timeZone: 'Asia/Kolkata',
     hour: '2-digit',
     minute: '2-digit',
@@ -144,16 +156,56 @@ function getIstParts() {
       timeZone: 'Asia/Kolkata',
       hour: '2-digit',
       hour12: false,
-    }).format(now)
+    }).format(validDate)
   );
   const minute = Number(
     new Intl.DateTimeFormat('en-GB', {
       timeZone: 'Asia/Kolkata',
       minute: '2-digit',
-    }).format(now)
+    }).format(validDate)
   );
 
-  return { nowMs: now.getTime(), dateStr, displayDate, timeStr, hour, minute };
+  return { nowMs: validDate.getTime(), dateStr, displayDate, timeStr, hour, minute };
+}
+
+function parseSungrowIstTimestamp(rawTs) {
+  if (!rawTs) return null;
+  const str = String(rawTs).trim();
+
+  if (/^\d{14}$/.test(str)) {
+    const iso = `${str.slice(0, 4)}-${str.slice(4, 6)}-${str.slice(6, 8)}T${str.slice(8, 10)}:${str.slice(10, 12)}:${str.slice(12, 14)}+05:30`;
+    const ms = Date.parse(iso);
+    return Number.isNaN(ms) ? null : ms;
+  }
+
+  if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(str)) {
+    const iso = str.replace(/\s+/, 'T') + '+05:30';
+    const ms = Date.parse(iso);
+    return Number.isNaN(ms) ? null : ms;
+  }
+
+  const fallback = Date.parse(str);
+  return Number.isNaN(fallback) ? null : fallback;
+}
+
+// --- ESTIMATE EXACT MILESTONE CROSSING TIME ---
+function estimateMilestoneTime(plant, todayKwhNum, targetKwh, fallbackTimeStr) {
+  const parsedUpdateMs = parseSungrowIstTimestamp(plant.curr_power_update_time);
+  const baseMs = parsedUpdateMs ?? Date.now();
+
+  const rawPower = parseFloat(plant.curr_power?.value);
+  const unit = String(plant.curr_power?.unit ?? 'W').toLowerCase();
+  const powerWatts = Number.isNaN(rawPower) ? 0 : unit === 'kw' ? rawPower * 1000 : rawPower;
+
+  const excessKwh = todayKwhNum - targetKwh;
+  if (excessKwh <= 0 || powerWatts <= 50) {
+    return getIstParts(new Date(baseMs)).timeStr || fallbackTimeStr;
+  }
+
+  const minsAgo = Math.min(Math.round(((excessKwh * 1000) / powerWatts) * 60), 120);
+  const estimatedMs = baseMs - minsAgo * 60 * 1000;
+
+  return getIstParts(new Date(estimatedMs)).timeStr;
 }
 
 // --- MAIN SINGLE-RUN EXECUTION ---
@@ -183,9 +235,11 @@ async function run() {
       plants.find((p) => String(p.ps_id) === String(CONFIG.psId)) || plants[0];
     if (!plant) throw new Error('Plant not found in response');
 
-    const todayKwhNum = parseFloat(plant.today_energy?.value ?? '0');
-    const currPowerW = plant.curr_power?.value ?? '0';
-    const currPowerUnit = plant.curr_power?.unit ?? 'W';
+    const todayKwhNum = parseFloat(plant.today_energy?.value ?? '0') || 0;
+    const rawPowerVal = parseFloat(plant.curr_power?.value);
+    const currPowerDisplay = Number.isNaN(rawPowerVal)
+      ? '0 W (Standby)'
+      : `${rawPowerVal} ${plant.curr_power?.unit ?? 'W'}`;
     const todayIncome = `₹${plant.today_income?.value ?? '0'}`;
 
     // 3. Fault & Daytime Offline Health Check
@@ -199,11 +253,9 @@ async function run() {
     const isDaytime = currentMins >= dayStartMins && currentMins <= dayEndMins;
 
     let minutesSinceUpdate = 0;
-    if (plant.curr_power_update_time) {
-      const lastUpdateMs = Date.parse(plant.curr_power_update_time);
-      if (!Number.isNaN(lastUpdateMs)) {
-        minutesSinceUpdate = Math.floor((ist.nowMs - lastUpdateMs) / 60000);
-      }
+    const lastUpdateMs = parseSungrowIstTimestamp(plant.curr_power_update_time);
+    if (lastUpdateMs !== null) {
+      minutesSinceUpdate = Math.floor((ist.nowMs - lastUpdateMs) / 60000);
     }
 
     const issues = [];
@@ -228,7 +280,7 @@ async function run() {
         ].join('\n');
 
         await sendTelegramMessage(alertMsg);
-        console.log(`[${ist.timeStr}] 🚨 Sent Fault/Offline Alert: ${reasonText}`);
+        console.log(`[${ist.timeStr}] 🚨 Fault/Offline Alert: ${reasonText}`);
 
         state.alertActive = true;
         state.lastAlertReason = reasonText;
@@ -238,41 +290,46 @@ async function run() {
       const recoveryMsg = [
         `✅ *Solar System Recovered — ${plant.ps_name}*`,
         `🕒 *Time:* ${ist.timeStr} IST`,
-        `☀️ *Current Output:* ${currPowerW} ${currPowerUnit}`,
+        `☀️ *Current Output:* ${currPowerDisplay}`,
         `🔋 *Total Today:* ${todayKwhNum} kWh`,
       ].join('\n');
 
       await sendTelegramMessage(recoveryMsg);
-      console.log(`[${ist.timeStr}] ✅ Sent System Recovery Alert!`);
+      console.log(`[${ist.timeStr}] ✅ System Recovery Alert!`);
 
       state.alertActive = false;
       state.lastAlertReason = '';
       await saveState(state);
     }
 
-    // 4. Notify ONLY at 1st unit (1 kWh) and 10th unit (10 kWh)
+    // 4. Notify ONLY at 1st unit (1 kWh) and 10th unit (10 kWh) with milestone crossing time
     const pendingMilestones = CONFIG.milestonesKwh.filter(
       (m) => todayKwhNum >= m && !state.notifiedMilestones.includes(m)
     );
 
     if (pendingMilestones.length > 0) {
       const highestReached = Math.max(...pendingMilestones);
+      const reachedTime = estimateMilestoneTime(plant, todayKwhNum, highestReached, ist.timeStr);
+
       const milestoneMsg = [
         `⚡ *Solar Milestone: ${highestReached} Unit${highestReached > 1 ? 's' : ''} Generated!*`,
-        `🕒 *Time:* ${ist.timeStr} IST`,
-        `🔋 *Total Today:* ${todayKwhNum} kWh`,
-        `☀️ *Current Output:* ${currPowerW} ${currPowerUnit}`,
+        `🎯 *Reached At:* ~${reachedTime} IST`,
+        `📨 *Alert Sent:* ${ist.timeStr} IST`,
+        `🔋 *Total Now:* ${todayKwhNum} kWh`,
+        `☀️ *Current Output:* ${currPowerDisplay}`,
         `💰 *Est. Savings Today:* ${todayIncome}`,
       ].join('\n');
 
       await sendTelegramMessage(milestoneMsg);
-      console.log(`[${ist.timeStr}] ✅ Sent ${highestReached} kWh milestone alert!`);
+      console.log(
+        `[${ist.timeStr}] ✅ ${highestReached} kWh milestone alert (reached ~${reachedTime})!`
+      );
 
       state.notifiedMilestones.push(...pendingMilestones);
       await saveState(state);
     } else {
       console.log(
-        `[${ist.timeStr}] Today: ${todayKwhNum} kWh | Live: ${currPowerW} ${currPowerUnit} (Notified: [${state.notifiedMilestones.join(', ')}])`
+        `[${ist.timeStr}] Today: ${todayKwhNum} kWh | Live: ${currPowerDisplay} (Notified: [${state.notifiedMilestones.join(', ')}])`
       );
     }
 
@@ -303,7 +360,7 @@ async function run() {
       ].join('\n');
 
       await sendTelegramMessage(eodMsg);
-      console.log(`[${ist.timeStr}] 🌙 Sent End-of-Day Solar Report!`);
+      console.log(`[${ist.timeStr}] 🌙 End-of-Day Solar Report!`);
 
       state.eodSent = true;
       await saveState(state);
