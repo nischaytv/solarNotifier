@@ -563,6 +563,17 @@ async function run() {
       state.eodSent = true;
       await saveState(state);
     }
+    // 8. Always sync today's running summary row to Google Sheet
+    await syncToGoogleSheet({
+      date: ist.displayDate,
+      dailyTotalKwh: todayKwhNum,
+      peakSunHours: eqHoursNum,
+      todayInr: todayIncomeNum,
+      totalEnergy: totalEnergyNum,
+      avgTempC,
+      maxTempC,
+      lastUpdated: `${ist.timeStr} IST`,
+    });
   } catch (err) {
     console.error(`[${ist.timeStr}] ❌ Check failed:`, err.message);
     process.exitCode = 1;
