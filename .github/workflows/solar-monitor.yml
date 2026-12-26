@@ -1,10 +1,11 @@
 name: Solar Generation Monitor
 
 on:
-  schedule:
-    # Runs every 30 mins from 01:30 UTC (7:00 AM IST) to 13:30 UTC (7:00 PM IST)
-    - cron: '0,30 1-13 * * *'
-  workflow_dispatch: # Allows manual testing from the Actions tab
+  workflow_dispatch: # Triggered every 30 mins (7 AM - 7 PM IST) via cron-job.org
+
+concurrency:
+  group: solar-monitor
+  cancel-in-progress: false
 
 permissions:
   contents: write
