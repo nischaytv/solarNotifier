@@ -1,7 +1,7 @@
 name: Solar Generation Monitor
 
 on:
-  workflow_dispatch: # Triggered every 30 mins (7 AM - 7 PM IST) via cron-job.org
+  workflow_dispatch: # Triggered hourly (7 AM - 7 PM IST) via cron-job.org
 
 concurrency:
   group: solar-monitor
@@ -39,6 +39,9 @@ jobs:
           ISOLAR_PLANT_ID: ${{ secrets.ISOLAR_PLANT_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GOOGLE_SHEET_WEBHOOK_URL: ${{ secrets.GOOGLE_SHEET_WEBHOOK_URL }}
+          LATITUDE: ${{ secrets.LATITUDE }}
+          LONGITUDE: ${{ secrets.LONGITUDE }}
         run: node eodSolar.mjs
 
       - name: Publish solar-data.json to GitHub
