@@ -1,11 +1,10 @@
-// eodSolar.mjs - Complete with Google Sheets & Secret-Based Local Temperature
+// eodSolar.mjs - Clean Version (Telegram + Google Sheets + Daytime Avg Temp)
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STATE_FILE = path.join(__dirname, 'solar-state.json');
-const DATA_FILE = path.join(__dirname, 'solar-data.json');
 
 const CONFIG = {
   baseUrl: ['https://', 'gateway', '.isolarcloud.in'].join(''),
@@ -40,7 +39,7 @@ const CONFIG = {
   googleSheetWebhookUrl: process.env.GOOGLE_SHEET_WEBHOOK_URL || '',
 };
 
-// --- STATE & JSON DATA PERSISTENCE ---
+// --- STATE PERSISTENCE ---
 async function loadState(todayIst) {
   try {
     const raw = await fs.readFile(STATE_FILE, 'utf8');
@@ -52,6 +51,7 @@ async function loadState(todayIst) {
         eodSent: state.eodSent ?? false,
         alertActive: state.alertActive ?? false,
         lastAlertReason: state.lastAlertReason ?? '',
+        hourlyTemps: Array.isArray(state.hourlyTemps) ? state.hourlyTemps : [],
       };
     }
   } catch {
@@ -63,6 +63,7 @@ async function loadState(todayIst) {
     eodSent: false,
     alertActive: false,
     lastAlertReason: '',
+    hourlyTemps: [],
   };
 }
 
@@ -91,62 +92,6 @@ async function fetchCurrentTempC() {
   } catch {
     return null;
   }
-}
-
-async function publishJsonData(payload, ist, currentTempC) {
-  let existingHistory = [];
-  try {
-    const raw = await fs.readFile(DATA_FILE, 'utf8');
-    const prev = JSON.parse(raw);
-    if (prev.date === ist.dateStr && Array.isArray(prev.intradayHistory)) {
-      existingHistory = prev.intradayHistory;
-    }
-  } catch {
-    // No previous data file or new day
-  }
-
-  const lastEntry = existingHistory[existingHistory.length - 1];
-  if (!lastEntry || lastEntry.timeIst !== ist.timeStr) {
-    existingHistory.push({
-      timeIst: ist.timeStr,
-      powerWatts: payload.live.powerWatts,
-      todayKwh: payload.generation.todayKwh,
-      tempC: currentTempC,
-    });
-  }
-
-  const validTemps = existingHistory
-    .map((entry) => entry.tempC)
-    .filter((t) => typeof t === 'number' && !Number.isNaN(t));
-
-  const avgTempC =
-    validTemps.length > 0
-      ? Number((validTemps.reduce((sum, t) => sum + t, 0) / validTemps.length).toFixed(1))
-      : currentTempC;
-  const maxTempC =
-    validTemps.length > 0 ? Number(Math.max(...validTemps).toFixed(1)) : currentTempC;
-
-  const output = {
-    ...payload,
-    weather: {
-      currentTempC,
-      avgTempC,
-      maxTempC,
-      unit: '°C',
-    },
-    intradayHistory: existingHistory,
-  };
-
-  if (CONFIG.dryRun) {
-    console.log('\n--- [DRY_RUN] SOLAR-DATA.JSON PREVIEW ---');
-    console.log(JSON.stringify(output, null, 2));
-    console.log('-----------------------------------------\n');
-    return { avgTempC, maxTempC };
-  }
-
-  await fs.writeFile(DATA_FILE, JSON.stringify(output, null, 2), 'utf8');
-  console.log(`[${ist.timeStr}] 📄 Updated solar-data.json (Avg Temp: ${avgTempC ?? 'N/A'}°C)`);
-  return { avgTempC, maxTempC };
 }
 
 // --- API REQUEST WRAPPER ---
@@ -269,7 +214,6 @@ function getIstParts(dateObj = new Date()) {
 
   return {
     nowMs: validDate.getTime(),
-    isoUtc: validDate.toISOString(),
     dateStr,
     displayDate,
     timeStr,
@@ -324,6 +268,7 @@ async function run() {
 
   try {
     const state = await loadState(ist.dateStr);
+    let stateChanged = false;
 
     // 1. Authenticate & fetch area temperature in parallel
     const [loginRes, currentTempC] = await Promise.all([
@@ -333,6 +278,18 @@ async function run() {
       }),
       fetchCurrentTempC(),
     ]);
+
+    if (typeof currentTempC === 'number' && !Number.isNaN(currentTempC)) {
+      state.hourlyTemps.push(currentTempC);
+      stateChanged = true;
+    }
+
+    const avgTempC =
+      state.hourlyTemps.length > 0
+        ? Number((state.hourlyTemps.reduce((sum, t) => sum + t, 0) / state.hourlyTemps.length).toFixed(1))
+        : currentTempC;
+    const maxTempC =
+      state.hourlyTemps.length > 0 ? Number(Math.max(...state.hourlyTemps).toFixed(1)) : currentTempC;
 
     const token = loginRes?.result_data?.token;
     if (!token) throw new Error('No token returned from /openapi/login');
@@ -352,17 +309,15 @@ async function run() {
     const todayKwhNum = parseFloat(plant.today_energy?.value ?? '0') || 0;
     const rawPowerVal = parseFloat(plant.curr_power?.value);
     const powerUnit = plant.curr_power?.unit ?? 'W';
-    const powerWatts = Number.isNaN(rawPowerVal)
-      ? 0
-      : String(powerUnit).toLowerCase() === 'kw'
-        ? Math.round(rawPowerVal * 1000)
-        : rawPowerVal;
-
     const currPowerDisplay = Number.isNaN(rawPowerVal)
       ? '0 W (Standby)'
       : `${rawPowerVal} ${powerUnit}`;
     const todayIncomeNum = parseFloat(plant.today_income?.value ?? '0') || 0;
     const todayIncome = `₹${plant.today_income?.value ?? '0'}`;
+    const totalEnergyNum = parseFloat(plant.total_energy?.value ?? '0') || 0;
+    const totalIncomeNum = parseFloat(plant.total_income?.value ?? '0') || 0;
+    const eqHoursNum = parseFloat(plant.equivalent_hour?.value ?? '0') || 0;
+    const co2TodayNum = parseFloat(plant.co2_reduce?.value ?? '0') || 0;
 
     // 3. Fault & Daytime Offline Health Check
     const faultCount = Number(plant.fault_count ?? 0);
@@ -390,50 +345,7 @@ async function run() {
       issues.push(`No telemetry update for ${minutesSinceUpdate} mins (possible Wi-Fi/MCB drop)`);
     }
 
-    // 4. Publish JSON Data & Compute Daytime Avg Temperature
-    const totalEnergyNum = parseFloat(plant.total_energy?.value ?? '0') || 0;
-    const totalIncomeNum = parseFloat(plant.total_income?.value ?? '0') || 0;
-    const eqHoursNum = parseFloat(plant.equivalent_hour?.value ?? '0') || 0;
-    const co2TodayNum = parseFloat(plant.co2_reduce?.value ?? '0') || 0;
-
-    const { avgTempC, maxTempC } = await publishJsonData(
-      {
-        plantId: String(plant.ps_id),
-        plantName: plant.ps_name,
-        date: ist.dateStr,
-        lastCheckedIst: `${ist.displayDate}, ${ist.timeStr} IST`,
-        lastCheckedUtc: ist.isoUtc,
-        inverterLastTelemetry: plant.curr_power_update_time ?? null,
-        live: {
-          powerWatts,
-          display: currPowerDisplay,
-          status: psStatus === 1 ? 'online' : 'offline',
-          statusCode: psStatus,
-        },
-        generation: {
-          todayKwh: todayKwhNum,
-          peakSunHours: eqHoursNum,
-          totalEnergy: totalEnergyNum,
-          totalEnergyUnit: plant.total_energy?.unit ?? 'kWh',
-        },
-        savings: {
-          currency: 'INR',
-          todayInr: todayIncomeNum,
-          totalInr: totalIncomeNum,
-          co2AvoidedTodayKg: co2TodayNum,
-        },
-        health: {
-          healthy: issues.length === 0,
-          faultCount,
-          alarmCount,
-          issues,
-        },
-      },
-      ist,
-      currentTempC
-    );
-
-    // 5. Send Fault / Recovery Alerts
+    // 4. Send Fault / Recovery Alerts
     if (issues.length > 0) {
       const reasonText = issues.join('; ');
       if (!state.alertActive || state.lastAlertReason !== reasonText) {
@@ -450,7 +362,7 @@ async function run() {
 
         state.alertActive = true;
         state.lastAlertReason = reasonText;
-        await saveState(state);
+        stateChanged = true;
       }
     } else if (state.alertActive) {
       const recoveryMsg = [
@@ -465,10 +377,10 @@ async function run() {
 
       state.alertActive = false;
       state.lastAlertReason = '';
-      await saveState(state);
+      stateChanged = true;
     }
 
-    // 6. Notify ONLY at 1st unit (1 kWh) and 10th unit (10 kWh)
+    // 5. Notify ONLY at 1st unit (1 kWh) and 10th unit (10 kWh)
     const pendingMilestones = CONFIG.milestonesKwh.filter(
       (m) => todayKwhNum >= m && !state.notifiedMilestones.includes(m)
     );
@@ -510,14 +422,14 @@ async function run() {
       await syncToGoogleSheet(sheetMilestonePayload);
 
       state.notifiedMilestones.push(...pendingMilestones);
-      await saveState(state);
+      stateChanged = true;
     } else {
       console.log(
-        `[${ist.timeStr}] Today: ${todayKwhNum} kWh | Live: ${currPowerDisplay} | Temp: ${currentTempC ?? 'N/A'}°C`
+        `[${ist.timeStr}] Today: ${todayKwhNum} kWh | Live: ${currPowerDisplay} | Temp: ${currentTempC ?? 'N/A'}°C (Avg: ${avgTempC ?? 'N/A'}°C)`
       );
     }
 
-    // 7. Send End-of-Day Summary once after 18:30 IST
+    // 6. Send End-of-Day Summary once after 18:30 IST
     const isPastEodTime =
       ist.hour > CONFIG.eodHourIst ||
       (ist.hour === CONFIG.eodHourIst && ist.minute >= CONFIG.eodMinuteIst);
@@ -561,9 +473,12 @@ async function run() {
       });
 
       state.eodSent = true;
+      stateChanged = true;
+    }
+
+    if (stateChanged) {
       await saveState(state);
     }
-    
   } catch (err) {
     console.error(`[${ist.timeStr}] ❌ Check failed:`, err.message);
     process.exitCode = 1;
