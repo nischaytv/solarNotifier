@@ -2,8 +2,8 @@
   "plantId": "3923009",
   "plantName": "Nischay",
   "date": "2026-12-27",
-  "lastCheckedIst": "27 Dec 2026, 12:15 am IST",
-  "lastCheckedUtc": "2026-12-26T18:45:17.908Z",
+  "lastCheckedIst": "27 Dec 2026, 12:21 am IST",
+  "lastCheckedUtc": "2026-12-26T18:51:33.022Z",
   "inverterLastTelemetry": "2026-12-26T20:46:26+08:00",
   "live": {
     "powerWatts": 0,
@@ -44,6 +44,12 @@
     },
     {
       "timeIst": "12:15 am",
+      "powerWatts": 0,
+      "todayKwh": 11.9,
+      "tempC": 20.9
+    },
+    {
+      "timeIst": "12:21 am",
       "powerWatts": 0,
       "todayKwh": 11.9,
       "tempC": 20.9
