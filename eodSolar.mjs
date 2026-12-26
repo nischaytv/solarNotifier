@@ -1,4 +1,4 @@
-//new code v2
+// eodSolar.mjs - Complete with Google Sheets & Secret-Based Local Temperature
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,11 @@ const CONFIG = {
   password: process.env.ISOLAR_PASSWORD || 'YOUR_ISOLARCLOUD_PASSWORD',
   psId: process.env.ISOLAR_PLANT_ID || 'YOUR_PLANT_ID',
 
-  // Set DRY_RUN=true when testing locally to print to console instead of Telegram
+  // Location Coordinates from GitHub Secrets
+  latitude: process.env.LATITUDE || '',
+  longitude: process.env.LONGITUDE || '',
+
+  // Set DRY_RUN=true when testing locally
   dryRun: process.env.DRY_RUN === 'true',
 
   // Specific Milestone & EOD Settings (IST)
@@ -30,9 +34,10 @@ const CONFIG = {
   dayEndMinuteIst: 30,
   staleThresholdMinutes: 45,
 
-  // Telegram Settings
+  // Telegram & Google Sheets Settings
   telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || 'YOUR_TELEGRAM_BOT_TOKEN',
   telegramChatId: process.env.TELEGRAM_CHAT_ID || 'YOUR_TELEGRAM_CHAT_ID',
+  googleSheetWebhookUrl: process.env.GOOGLE_SHEET_WEBHOOK_URL || '',
 };
 
 // --- STATE & JSON DATA PERSISTENCE ---
@@ -69,7 +74,26 @@ async function saveState(state) {
   await fs.writeFile(STATE_FILE, JSON.stringify(state, null, 2), 'utf8');
 }
 
-async function publishJsonData(payload, ist) {
+async function fetchCurrentTempC() {
+  if (!CONFIG.latitude || !CONFIG.longitude) {
+    console.log('⚠️ LATITUDE / LONGITUDE secrets not set; skipping temperature');
+    return null;
+  }
+
+  try {
+    const weatherHost = ['https://', 'api', '.open-meteo.com'].join('');
+    const url = `${weatherHost}/v1/forecast?latitude=${encodeURIComponent(CONFIG.latitude)}&longitude=${encodeURIComponent(CONFIG.longitude)}&current=temperature_2m`;
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const json = await res.json();
+    const temp = json?.current?.temperature_2m;
+    return typeof temp === 'number' ? Number(temp.toFixed(1)) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function publishJsonData(payload, ist, currentTempC) {
   let existingHistory = [];
   try {
     const raw = await fs.readFile(DATA_FILE, 'utf8');
@@ -81,18 +105,35 @@ async function publishJsonData(payload, ist) {
     // No previous data file or new day
   }
 
-  // Append current reading (avoid duplicate timestamps)
   const lastEntry = existingHistory[existingHistory.length - 1];
   if (!lastEntry || lastEntry.timeIst !== ist.timeStr) {
     existingHistory.push({
       timeIst: ist.timeStr,
       powerWatts: payload.live.powerWatts,
       todayKwh: payload.generation.todayKwh,
+      tempC: currentTempC,
     });
   }
 
+  const validTemps = existingHistory
+    .map((entry) => entry.tempC)
+    .filter((t) => typeof t === 'number' && !Number.isNaN(t));
+
+  const avgTempC =
+    validTemps.length > 0
+      ? Number((validTemps.reduce((sum, t) => sum + t, 0) / validTemps.length).toFixed(1))
+      : currentTempC;
+  const maxTempC =
+    validTemps.length > 0 ? Number(Math.max(...validTemps).toFixed(1)) : currentTempC;
+
   const output = {
     ...payload,
+    weather: {
+      currentTempC,
+      avgTempC,
+      maxTempC,
+      unit: '°C',
+    },
     intradayHistory: existingHistory,
   };
 
@@ -100,11 +141,12 @@ async function publishJsonData(payload, ist) {
     console.log('\n--- [DRY_RUN] SOLAR-DATA.JSON PREVIEW ---');
     console.log(JSON.stringify(output, null, 2));
     console.log('-----------------------------------------\n');
-    return;
+    return { avgTempC, maxTempC };
   }
 
   await fs.writeFile(DATA_FILE, JSON.stringify(output, null, 2), 'utf8');
-  console.log(`[${ist.timeStr}] 📄 Updated solar-data.json`);
+  console.log(`[${ist.timeStr}] 📄 Updated solar-data.json (Avg Temp: ${avgTempC ?? 'N/A'}°C)`);
+  return { avgTempC, maxTempC };
 }
 
 // --- API REQUEST WRAPPER ---
@@ -147,7 +189,7 @@ async function callSungrowApi(endpoint, payloadObj) {
   return data;
 }
 
-// --- TELEGRAM SENDER ---
+// --- TELEGRAM & GOOGLE SHEETS SENDERS ---
 async function sendTelegramMessage(text) {
   if (CONFIG.dryRun) {
     console.log('\n--- [DRY_RUN] TELEGRAM MESSAGE PREVIEW ---');
@@ -171,6 +213,27 @@ async function sendTelegramMessage(text) {
 
   if (!res.ok) {
     throw new Error(`Telegram API Error (${res.status}): ${await res.text()}`);
+  }
+}
+
+async function syncToGoogleSheet(payload) {
+  if (CONFIG.dryRun || !CONFIG.googleSheetWebhookUrl) return;
+
+  try {
+    const res = await fetch(CONFIG.googleSheetWebhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      redirect: 'follow',
+    });
+
+    if (!res.ok) {
+      console.error(`Google Sheet sync failed (${res.status}): ${await res.text()}`);
+    } else {
+      console.log('📊 Synced row to Google Sheet');
+    }
+  } catch (err) {
+    console.error('Google Sheet sync error:', err.message);
   }
 }
 
@@ -262,11 +325,15 @@ async function run() {
   try {
     const state = await loadState(ist.dateStr);
 
-    // 1. Authenticate
-    const loginRes = await callSungrowApi('/openapi/login', {
-      user_account: CONFIG.username,
-      user_password: CONFIG.password,
-    });
+    // 1. Authenticate & fetch area temperature in parallel
+    const [loginRes, currentTempC] = await Promise.all([
+      callSungrowApi('/openapi/login', {
+        user_account: CONFIG.username,
+        user_password: CONFIG.password,
+      }),
+      fetchCurrentTempC(),
+    ]);
+
     const token = loginRes?.result_data?.token;
     if (!token) throw new Error('No token returned from /openapi/login');
 
@@ -323,13 +390,13 @@ async function run() {
       issues.push(`No telemetry update for ${minutesSinceUpdate} mins (possible Wi-Fi/MCB drop)`);
     }
 
-    // 4. Publish JSON Data to solar-data.json
+    // 4. Publish JSON Data & Compute Daytime Avg Temperature
     const totalEnergyNum = parseFloat(plant.total_energy?.value ?? '0') || 0;
     const totalIncomeNum = parseFloat(plant.total_income?.value ?? '0') || 0;
     const eqHoursNum = parseFloat(plant.equivalent_hour?.value ?? '0') || 0;
     const co2TodayNum = parseFloat(plant.co2_reduce?.value ?? '0') || 0;
 
-    await publishJsonData(
+    const { avgTempC, maxTempC } = await publishJsonData(
       {
         plantId: String(plant.ps_id),
         plantName: plant.ps_name,
@@ -362,7 +429,8 @@ async function run() {
           issues,
         },
       },
-      ist
+      ist,
+      currentTempC
     );
 
     // 5. Send Fault / Recovery Alerts
@@ -423,11 +491,29 @@ async function run() {
         `[${ist.timeStr}] ✅ ${highestReached} kWh milestone alert (reached ~${reachedTime})!`
       );
 
+      const sheetMilestonePayload = {
+        date: ist.displayDate,
+        dailyTotalKwh: todayKwhNum,
+        peakSunHours: eqHoursNum,
+        todayInr: todayIncomeNum,
+        totalEnergy: totalEnergyNum,
+        avgTempC,
+        maxTempC,
+        lastUpdated: `${ist.timeStr} IST`,
+      };
+      if (pendingMilestones.includes(1)) {
+        sheetMilestonePayload.milestone1Time = estimateMilestoneTime(plant, todayKwhNum, 1, ist.timeStr);
+      }
+      if (pendingMilestones.includes(10)) {
+        sheetMilestonePayload.milestone10Time = estimateMilestoneTime(plant, todayKwhNum, 10, ist.timeStr);
+      }
+      await syncToGoogleSheet(sheetMilestonePayload);
+
       state.notifiedMilestones.push(...pendingMilestones);
       await saveState(state);
     } else {
       console.log(
-        `[${ist.timeStr}] Today: ${todayKwhNum} kWh | Live: ${currPowerDisplay} (Notified: [${state.notifiedMilestones.join(', ')}])`
+        `[${ist.timeStr}] Today: ${todayKwhNum} kWh | Live: ${currPowerDisplay} | Temp: ${currentTempC ?? 'N/A'}°C`
       );
     }
 
@@ -443,6 +529,8 @@ async function run() {
       const co2Today = `${co2TodayNum} ${plant.co2_reduce?.unit ?? 'kg'}`;
       const totalIssues = faultCount + alarmCount;
       const statusText = totalIssues === 0 ? '✅ Normal (0 faults)' : `⚠️ ${totalIssues} alert(s)`;
+      const tempLine =
+        avgTempC !== null ? `🌡️ *Daytime Temp:* Avg ${avgTempC}°C (Max ${maxTempC}°C)` : null;
 
       const eodMsg = [
         `☀️ *End-of-Day Solar Report — ${plant.ps_name}*`,
@@ -450,6 +538,7 @@ async function run() {
         ``,
         `⚡ *Today's Generation:* ${todayKwhNum} kWh`,
         `⏱️ *Peak Sun Hours:* ${eqHours}`,
+        ...(tempLine ? [tempLine] : []),
         `💰 *Est. Today's Value:* ${todayIncome}`,
         `🌱 *CO₂ Avoided Today:* ${co2Today}`,
         ``,
@@ -459,6 +548,17 @@ async function run() {
 
       await sendTelegramMessage(eodMsg);
       console.log(`[${ist.timeStr}] 🌙 End-of-Day Solar Report!`);
+
+      await syncToGoogleSheet({
+        date: ist.displayDate,
+        dailyTotalKwh: todayKwhNum,
+        peakSunHours: eqHoursNum,
+        todayInr: todayIncomeNum,
+        totalEnergy: totalEnergyNum,
+        avgTempC,
+        maxTempC,
+        lastUpdated: `${ist.timeStr} IST (EOD)`,
+      });
 
       state.eodSent = true;
       await saveState(state);
