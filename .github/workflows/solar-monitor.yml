@@ -7,9 +7,6 @@ concurrency:
   group: solar-monitor
   cancel-in-progress: false
 
-permissions:
-  contents: write
-
 jobs:
   monitor:
     runs-on: ubuntu-latest
@@ -43,14 +40,3 @@ jobs:
           LATITUDE: ${{ secrets.LATITUDE }}
           LONGITUDE: ${{ secrets.LONGITUDE }}
         run: node eodSolar.mjs
-
-      - name: Publish solar-data.json to GitHub
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@github.com"
-          git add solar-data.json
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: update solar-data.json [skip ci]"
-            git pull --rebase
-            git push
-          fi
