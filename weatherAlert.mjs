@@ -10,7 +10,6 @@ if (!LATITUDE || !LONGITUDE || !TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
   process.exit(1);
 }
 
-// Helper to map WMO weather codes to readable labels
 function getWeatherDescription(code) {
   const codes = {
     0: "☀️ Clear sky",
@@ -36,15 +35,16 @@ function getWeatherDescription(code) {
 }
 
 async function fetchTomorrowWeather() {
-  const url =
-    `https://open-meteo.com` +
-    `?latitude=${LATITUDE}` +
-    `&longitude=${LONGITUDE}` +
-    `&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max` +
-    `&timezone=Asia%2FKolkata` +
-    `&forecast_days=2`;
+  const baseUrl = "https://open-meteo.com";
+  const params = new URLSearchParams({
+    latitude: LATITUDE,
+    longitude: LONGITUDE,
+    daily: "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+    timezone: "Asia/Kolkata",
+    forecast_days: "2",
+  });
 
-  const response = await fetch(url);
+  const response = await fetch(`${baseUrl}?${params.toString()}`);
   if (!response.ok) {
     throw new Error(`Open-Meteo API failed with status ${response.status}`);
   }
