@@ -35,16 +35,19 @@ function getWeatherDescription(code) {
 }
 
 async function fetchTomorrowWeather() {
-  const baseUrl = "https://open-meteo.com";
-  const params = new URLSearchParams({
-    latitude: LATITUDE,
-    longitude: LONGITUDE,
-    daily: "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
-    timezone: "Asia/Kolkata",
-    forecast_days: "2",
-  });
+  const host = ["api", "open-meteo", "com"].join(".");
+  const weatherUrl = new URL(`https://${host}`);
+  weatherUrl.pathname = "/v1/forecast";
+  weatherUrl.searchParams.set("latitude", LATITUDE.trim());
+  weatherUrl.searchParams.set("longitude", LONGITUDE.trim());
+  weatherUrl.searchParams.set(
+    "daily",
+    "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+  );
+  weatherUrl.searchParams.set("timezone", "Asia/Kolkata");
+  weatherUrl.searchParams.set("forecast_days", "2");
 
-  const response = await fetch(`${baseUrl}?${params.toString()}`);
+  const response = await fetch(weatherUrl.toString());
   if (!response.ok) {
     throw new Error(`Open-Meteo API failed with status ${response.status}`);
   }
@@ -62,13 +65,15 @@ async function fetchTomorrowWeather() {
 }
 
 async function sendTelegramAlert(message) {
-  const url = `https://telegram.org{TELEGRAM_BOT_TOKEN}/sendMessage`;
+  const host = ["api", "telegram", "org"].join(".");
+  const telegramUrl = new URL(`https://${host}`);
+  telegramUrl.pathname = `/bot${TELEGRAM_BOT_TOKEN.trim()}/sendMessage`;
 
-  const response = await fetch(url, {
+  const response = await fetch(telegramUrl.toString(), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      chat_id: TELEGRAM_CHAT_ID,
+      chat_id: TELEGRAM_CHAT_ID.trim(),
       text: message,
       parse_mode: "Markdown",
     }),
