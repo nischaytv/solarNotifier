@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  send-weather:
+  weather-alert:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -15,8 +15,10 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Run weather alert script
+      - name: Send Tomorrow Weather Alert
         env:
+          LATITUDE: ${{ secrets.LATITUDE }}
+          LONGITUDE: ${{ secrets.LONGITUDE }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: node weatherAlert.mjs
