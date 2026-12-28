@@ -1,4 +1,4 @@
-// eodSolar.mjs - Clean Version (Telegram + Google Sheets + Daytime Avg Temp)
+// eodSolar.mjs - Clean Version (Telegram + Google Sheets EOD-only + Daytime Avg Temp)
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -48,6 +48,8 @@ async function loadState(todayIst) {
       return {
         date: todayIst,
         notifiedMilestones: Array.isArray(state.notifiedMilestones) ? state.notifiedMilestones : [],
+        milestone1Time: state.milestone1Time ?? '',
+        milestone10Time: state.milestone10Time ?? '',
         eodSent: state.eodSent ?? false,
         alertActive: state.alertActive ?? false,
         lastAlertReason: state.lastAlertReason ?? '',
@@ -60,6 +62,8 @@ async function loadState(todayIst) {
   return {
     date: todayIst,
     notifiedMilestones: [],
+    milestone1Time: '',
+    milestone10Time: '',
     eodSent: false,
     alertActive: false,
     lastAlertReason: '',
@@ -175,7 +179,7 @@ async function syncToGoogleSheet(payload) {
     if (!res.ok) {
       console.error(`Google Sheet sync failed (${res.status}): ${await res.text()}`);
     } else {
-      console.log('📊 Synced row to Google Sheet');
+      console.log('📊 Synced EOD row to Google Sheet');
     }
   } catch (err) {
     console.error('Google Sheet sync error:', err.message);
@@ -380,7 +384,7 @@ async function run() {
       stateChanged = true;
     }
 
-    // 5. Notify ONLY at 1st unit (1 kWh) and 10th unit (10 kWh)
+    // 5. Notify Telegram ONLY at 1 kWh and 10 kWh (store times for EOD Sheet sync)
     const pendingMilestones = CONFIG.milestonesKwh.filter(
       (m) => todayKwhNum >= m && !state.notifiedMilestones.includes(m)
     );
@@ -403,23 +407,12 @@ async function run() {
         `[${ist.timeStr}] ✅ ${highestReached} kWh milestone alert (reached ~${reachedTime})!`
       );
 
-      const sheetMilestonePayload = {
-        date: ist.displayDate,
-        dailyTotalKwh: todayKwhNum,
-        peakSunHours: eqHoursNum,
-        todayInr: todayIncomeNum,
-        totalEnergy: totalEnergyNum,
-        avgTempC,
-        maxTempC,
-        lastUpdated: `${ist.timeStr} IST`,
-      };
-      if (pendingMilestones.includes(1)) {
-        sheetMilestonePayload.milestone1Time = estimateMilestoneTime(plant, todayKwhNum, 1, ist.timeStr);
+      if (pendingMilestones.includes(1) && !state.milestone1Time) {
+        state.milestone1Time = estimateMilestoneTime(plant, todayKwhNum, 1, ist.timeStr);
       }
-      if (pendingMilestones.includes(10)) {
-        sheetMilestonePayload.milestone10Time = estimateMilestoneTime(plant, todayKwhNum, 10, ist.timeStr);
+      if (pendingMilestones.includes(10) && !state.milestone10Time) {
+        state.milestone10Time = estimateMilestoneTime(plant, todayKwhNum, 10, ist.timeStr);
       }
-      await syncToGoogleSheet(sheetMilestonePayload);
 
       state.notifiedMilestones.push(...pendingMilestones);
       stateChanged = true;
@@ -429,7 +422,7 @@ async function run() {
       );
     }
 
-    // 6. Send End-of-Day Summary once after 18:30 IST
+    // 6. Send End-of-Day Summary + Single Google Sheet Sync once after 18:30 IST
     const isPastEodTime =
       ist.hour > CONFIG.eodHourIst ||
       (ist.hour === CONFIG.eodHourIst && ist.minute >= CONFIG.eodMinuteIst);
@@ -461,7 +454,7 @@ async function run() {
       await sendTelegramMessage(eodMsg);
       console.log(`[${ist.timeStr}] 🌙 End-of-Day Solar Report!`);
 
-      await syncToGoogleSheet({
+      const eodSheetPayload = {
         date: ist.displayDate,
         dailyTotalKwh: todayKwhNum,
         peakSunHours: eqHoursNum,
@@ -470,7 +463,11 @@ async function run() {
         avgTempC,
         maxTempC,
         lastUpdated: `${ist.timeStr} IST (EOD)`,
-      });
+      };
+      if (state.milestone1Time) eodSheetPayload.milestone1Time = state.milestone1Time;
+      if (state.milestone10Time) eodSheetPayload.milestone10Time = state.milestone10Time;
+
+      await syncToGoogleSheet(eodSheetPayload);
 
       state.eodSent = true;
       stateChanged = true;
